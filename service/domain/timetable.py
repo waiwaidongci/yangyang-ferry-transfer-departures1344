@@ -133,6 +133,28 @@ def departures(db, release, port, start, end):
     ]
 
 
+def departures_across(db, releases, port, start, end):
+    """Union of departure windows from several releases of the same dock.
+
+    Each entry is an ``(release, sailing)`` pair so callers can apply the
+    handover rule that decides which edition actually owns a leg.
+    """
+    if not releases:
+        return []
+    placeholders = ",".join("?" for _ in releases)
+    return [
+        (owner, Sailing(boat, origin, destination, departure, arrival, carrier))
+        for boat, origin, destination, departure, arrival, carrier, owner in db.execute(
+            f"""SELECT boat,departure_port,arrival_port,dep,arr,carrier,release
+                FROM sailing
+                WHERE release IN ({placeholders}) AND departure_port=?
+                  AND dep BETWEEN ? AND ?
+                ORDER BY dep,boat,release""",
+            (*releases, port, start, end),
+        )
+    ]
+
+
 def corridors(db, release):
     require_stage(db, release)
     return [

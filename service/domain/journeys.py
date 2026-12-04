@@ -1,9 +1,16 @@
-"""Bounded direct and one-transfer recall over a consistent live snapshot."""
+"""Bounded direct and one-transfer recall over a consistent live snapshot.
+
+A query pins a single :class:`~service.domain.handoff.Resolver`.  Every leg is
+then read from the release that owns it under that handover arrangement, its
+telegram is resolved through the continuation alias table, and the two boat
+numbers of one continued voyage collapse into a single trip.  Releasing a new
+handover mid-query cannot change the arrangement already in use.
+"""
 from collections import Counter
 from dataclasses import dataclass
 from math import isfinite
 
-from . import notices, timetable, transfers
+from . import handoff, notices, timetable, transfers
 
 
 @dataclass(frozen=True)
@@ -41,10 +48,40 @@ class Query:
         return cls(origin, destination, now, horizon, accessible, max_age, maximum_risk, limit)
 
 
+@dataclass(frozen=True)
+class ReleasedLeg:
+    """A live sailing paired with the release and telegram that evidence it."""
+    live: "notices.LiveSailing"
+    release: int
+    notice_boat: str
+
+    @property
+    def leg(self):
+        return self.live.leg
+
+    @property
+    def dep(self):
+        return self.live.dep
+
+    @property
+    def arr(self):
+        return self.live.arr
+
+    @property
+    def sequence(self):
+        return self.live.sequence
+
+    @property
+    def reasons(self):
+        return self.live.reasons
+
+
 def leg_result(value):
+    notice_boat = value.notice_boat if isinstance(value, ReleasedLeg) else value.leg.boat
     return {"sailing": value.leg.boat, "origin": value.leg.departure_port,
             "destination": value.leg.arrival_port, "departure": value.dep,
-            "arrival": value.arr, "notice_sequence": value.sequence,
+            "arrival": value.arr, "release": value.release,
+            "notice_boat": notice_boat, "notice_sequence": value.sequence,
             "timing_reasons": list(value.reasons)}
 
 
@@ -62,26 +99,66 @@ def itinerary(first, second=None, connection=None):
 
 
 class Recall:
-    def __init__(self, db, release, request):
+    def __init__(self, db, release, request, resolver=None):
         self.db = db
         self.release = release
         self.request = request
+        # Pinned once: all legs of one answer share the same handover view and
+        # the same notice snapshot, even if a release is published concurrently.
+        self.resolver = resolver if resolver is not None else handoff.Resolver(db)
         self.events = notices.snapshot(db)
         self.rejected = Counter()
         self.connections = {}
+        self.handoff_evidence = {}
+
+    def _releases(self, port):
+        releases = self.resolver.releases_for(port)
+        return releases if releases is not None else [self.release]
+
+    def _live(self, leg, owner):
+        """Resolve a sailing through its inherited telegram, if any."""
+        notice_boat = self.resolver.notice_key(owner, leg.boat)
+        notice = self.events.get(notice_boat)
+        feed = {notice_boat: notice} if notice is not None else {}
+        live, reason = notices.effective(leg, feed, self.request.now,
+                                         self.request.max_age, boat=notice_boat)
+        if live is not None:
+            live = ReleasedLeg(live, owner, notice_boat)
+        return live, reason
 
     def options(self, port, low, high):
         key = (port, low, high)
         if key not in self.connections:
-            live = []
-            for leg in timetable.departures(self.db, self.release, port, max(0, low - 360), high):
-                effective, reason = notices.effective(leg, self.events, self.request.now,
-                                                      self.request.max_age)
+            live_options = []
+            # Deduplication is scoped to this single option set: the same leg
+            # may legitimately anchor several itineraries, but the two numbers
+            # of one continued voyage must never both appear as alternatives.
+            seen_trips = set()
+            releases = self._releases(port)
+            for source, leg in timetable.departures_across(
+                    self.db, releases, port, max(0, low - 360), high):
+                owner = self.resolver.release_for_sailing(port, leg.dep) or self.release
+                # The cutover assigns a leg to an edition by its *timetable*
+                # departure.  A leg stored in the other edition is invisible at
+                # this dock even if an operational delay moves its real time.
+                if owner != source:
+                    self.rejected["outside_handoff_window"] += 1
+                    continue
+                effective, reason = self._live(leg, owner)
                 if reason:
                     self.rejected[reason] += 1
-                elif low <= effective.dep <= high:
-                    live.append(effective)
-            self.connections[key] = live
+                    continue
+                identity = self.resolver.identity(owner, leg.boat)
+                if identity in seen_trips:
+                    self.rejected["continuation_duplicate"] += 1
+                    continue
+                if low <= effective.dep <= high:
+                    seen_trips.add(identity)
+                    live_options.append(effective)
+            self.connections[key] = live_options
+            arrangement = self.resolver.evidence(port)
+            if arrangement is not None:
+                self.handoff_evidence[port] = arrangement
         return self.connections[key]
 
     def connect(self, first):
@@ -109,18 +186,25 @@ class Recall:
                 yield from self.connect(first)
 
 
+def _bases(recall):
+    """Handoff arrangements actually consulted, sorted for stable output."""
+    return sorted(recall.handoff_evidence.values(),
+                  key=lambda item: (item["port"], item["version"]))
+
+
 def search(db, data):
     request = Query.parse(data)
     release = timetable.active_release(db)
     if release is None:
         return {"release": None, "status": "schedule_unavailable", "journeys": [], "keys": [],
-                "notices": notices.feed_watermark(db), "suppressed": {}}
-    recall = Recall(db, release, request)
+                "notices": notices.feed_watermark(db), "suppressed": {}, "handoffs": []}
+    resolver = handoff.Resolver(db)
+    recall = Recall(db, release, request, resolver)
     ranked = sorted(recall.candidates(), key=lambda row: (row["cost"], row["arrival"], row["key"]))
     chosen = ranked[:request.limit]
     return {"release": release, "status": "ok" if chosen else "no_service", "journeys": chosen,
             "keys": [row["key"] for row in chosen], "notices": notices.feed_watermark(db),
-            "suppressed": dict(recall.rejected)}
+            "suppressed": dict(recall.rejected), "handoffs": _bases(recall)}
 
 
 def first_departure_per_corridor(db, data):
@@ -128,12 +212,14 @@ def first_departure_per_corridor(db, data):
     query = Query.parse(data)
     release = timetable.active_release(db)
     if release is None:
-        return {"release": None, "corridors": {}}
-    recall = Recall(db, release, query)
+        return {"release": None, "corridors": {}, "handoffs": []}
+    resolver = handoff.Resolver(db)
+    recall = Recall(db, release, query, resolver)
     corridor = {}
     options = recall.options(query.origin, query.now, query.now + query.horizon)
     for option in sorted(options, key=lambda value: (value.dep, value.leg.boat)):
         arrival_port = option.leg.arrival_port
         if arrival_port not in corridor:
             corridor[arrival_port] = leg_result(option)
-    return {"release": release, "corridors": corridor, "suppressed": dict(recall.rejected)}
+    return {"release": release, "corridors": corridor, "suppressed": dict(recall.rejected),
+            "handoffs": _bases(recall)}

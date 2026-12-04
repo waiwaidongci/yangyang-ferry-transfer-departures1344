@@ -85,8 +85,8 @@ def snapshot(db):
     return {row["boat"]: Notice.row(row) for row in db.execute("SELECT * FROM notice")}
 
 
-def effective(leg, notices, now, max_age):
-    notice = notices.get(leg.boat)
+def effective(leg, notices, now, max_age, boat=None):
+    notice = notices.get(leg.boat if boat is None else boat)
     if not notice:
         return LiveSailing(leg, leg.dep, leg.arr, None, ("schedule_only",)), None
     if notice.state == "cancelled":
